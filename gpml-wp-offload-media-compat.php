@@ -2,7 +2,7 @@
 /**
  * Plugin Name: GPML WP Offload Media Compat
  * Description: Refreshes GP Media Library file upload entry URLs after WP Offload Media finishes offloading attachments.
- * Version: 0.3.0
+ * Version: 0.4.0
  * Author: Abundant Designs
  * Requires PHP: 7.4
  *
@@ -18,6 +18,7 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 	const CRON_HOOK    = 'dpf_gpml_womc_refresh_entry_urls';
 	const QUEUE_OPTION = 'dpf_gpml_womc_retry_queue';
 	const MAX_ATTEMPTS = 5;
+	const MAX_QUEUE_ITEMS = 100;
 	const RETRY_DELAY  = 60;
 
 	private static $instance = null;
@@ -148,14 +149,14 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 				}
 			}
 
-			$this->log(
+			$this->debug(
 				'Field URL refresh state.',
 				array(
 					'entry_id'        => (int) $entry['id'],
 					'field_id'        => $field_id,
 					'attachment_count' => count( $attachment_ids ),
 					'offloaded_count'  => $offloaded_count,
-					'needs_retry'      => $needs_retry,
+					'field_needs_retry' => function_exists( 'as3cf_get_attachment_url' ) && $offloaded_count < count( $attachment_ids ),
 				)
 			);
 
@@ -308,6 +309,7 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 			'next_run' => $next_run,
 		);
 
+		$queue = $this->trim_queue( $queue );
 		$this->update_queue( $queue );
 		$result = $this->ensure_queue_event_scheduled( $next_run );
 
@@ -337,7 +339,7 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 			unset( $queue[ $key ] );
 		}
 
-		$this->log(
+		$this->debug(
 			'Queue processor checked for due refreshes.',
 			array(
 				'source'      => $source,
@@ -412,6 +414,21 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 		return is_array( $queue ) ? $queue : array();
 	}
 
+	private function trim_queue( $queue ) {
+		if ( count( $queue ) <= self::MAX_QUEUE_ITEMS ) {
+			return $queue;
+		}
+
+		uasort(
+			$queue,
+			function ( $a, $b ) {
+				return (int) $a['next_run'] <=> (int) $b['next_run'];
+			}
+		);
+
+		return array_slice( $queue, - self::MAX_QUEUE_ITEMS, null, true );
+	}
+
 	private function update_queue( $queue ) {
 		update_option( self::QUEUE_OPTION, $queue, false );
 	}
@@ -421,6 +438,14 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 	}
 
 	private function log( $message, $context = array() ) {
+		if ( ! ( defined( 'WP_DEBUG' ) && WP_DEBUG && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) ) {
+			return;
+		}
+
+		error_log( '[GPML WP Offload Media Compat] ' . $message . ( $context ? ' ' . print_r( $context, true ) : '' ) );
+	}
+
+	private function debug( $message, $context = array() ) {
 		$debug_enabled = defined( 'DPF_GPML_WOMC_DEBUG' ) ? DPF_GPML_WOMC_DEBUG : ( defined( 'WP_DEBUG' ) && WP_DEBUG && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG );
 
 		if ( ! $debug_enabled ) {
