@@ -2,7 +2,7 @@
 /**
  * Plugin Name: GPML WP Offload Media Compat
  * Description: Refreshes GP Media Library file upload entry URLs after WP Offload Media finishes offloading attachments.
- * Version: 0.2.0
+ * Version: 0.3.0
  * Author: Abundant Designs
  * Requires PHP: 7.4
  *
@@ -16,9 +16,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class DPF_GPML_WP_Offload_Media_Compat {
 
 	const CRON_HOOK    = 'dpf_gpml_womc_refresh_entry_urls';
+	const QUEUE_OPTION = 'dpf_gpml_womc_retry_queue';
 	const MAX_ATTEMPTS = 5;
 	const RETRY_DELAY  = 60;
-	const LOCK_TTL     = 30;
 
 	private static $instance = null;
 
@@ -35,6 +35,7 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 	private function __construct() {
 		add_filter( 'gform_entry_post_save', array( $this, 'refresh_after_gpml_import' ), 50, 2 );
 		add_action( self::CRON_HOOK, array( $this, 'refresh_from_cron' ), 10, 3 );
+		add_action( 'init', array( $this, 'maybe_process_due_queue_on_cron' ) );
 	}
 
 	public function refresh_after_gpml_import( $entry, $form ) {
@@ -47,10 +48,16 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 		return $entry;
 	}
 
-	public function refresh_from_cron( $entry_id, $form_id, $attempt = 1 ) {
+	public function refresh_from_cron( $entry_id = 0, $form_id = 0, $attempt = 1 ) {
 		$entry_id = absint( $entry_id );
 		$form_id  = absint( $form_id );
 		$attempt  = max( 1, absint( $attempt ) );
+
+		if ( ! $entry_id || ! $form_id ) {
+			$this->process_due_queue( 'cron_hook' );
+
+			return;
+		}
 
 		$this->log( 'Cron refresh started.', compact( 'entry_id', 'form_id', 'attempt' ) );
 
@@ -59,6 +66,14 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 		if ( ! empty( $result['needs_retry'] ) && $attempt < self::MAX_ATTEMPTS ) {
 			$this->schedule_refresh( $entry_id, $form_id, $attempt + 1 );
 		}
+	}
+
+	public function maybe_process_due_queue_on_cron() {
+		if ( ! ( defined( 'DOING_CRON' ) && DOING_CRON ) ) {
+			return;
+		}
+
+		$this->process_due_queue( 'cron_init' );
 	}
 
 	private function refresh_entry_urls( $entry, $form = null ) {
@@ -75,16 +90,6 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 
 		if ( is_wp_error( $entry ) || empty( $entry['id'] ) || empty( $entry['form_id'] ) ) {
 			$this->log( 'Unable to load entry for refresh.', array( 'entry' => $entry ) );
-
-			return array(
-				'updated'     => false,
-				'needs_retry' => false,
-			);
-		}
-
-		$lock_key = $this->get_lock_key( (int) $entry['id'] );
-		if ( get_transient( $lock_key ) ) {
-			$this->log( 'Skipping refresh because entry is temporarily locked.', array( 'entry_id' => (int) $entry['id'] ) );
 
 			return array(
 				'updated'     => false,
@@ -110,8 +115,6 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 		$updated            = false;
 		$needs_retry        = false;
 
-		set_transient( $lock_key, 1, self::LOCK_TTL );
-
 		foreach ( $form['fields'] as $field ) {
 			if ( ! $this->is_gpml_file_upload_field( $field ) ) {
 				continue;
@@ -126,7 +129,8 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 				continue;
 			}
 
-			$new_urls = $current_urls;
+			$new_urls       = $current_urls;
+			$offloaded_count = 0;
 
 			foreach ( $attachment_ids as $index => $attachment_id ) {
 				$url = $this->get_best_attachment_url( $attachment_id, $is_offloaded );
@@ -138,7 +142,22 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 				if ( function_exists( 'as3cf_get_attachment_url' ) && ! $is_offloaded ) {
 					$needs_retry = true;
 				}
+
+				if ( $is_offloaded ) {
+					$offloaded_count++;
+				}
 			}
+
+			$this->log(
+				'Field URL refresh state.',
+				array(
+					'entry_id'        => (int) $entry['id'],
+					'field_id'        => $field_id,
+					'attachment_count' => count( $attachment_ids ),
+					'offloaded_count'  => $offloaded_count,
+					'needs_retry'      => $needs_retry,
+				)
+			);
 
 			ksort( $new_urls );
 			$new_urls = array_values( array_filter( $new_urls ) );
@@ -150,6 +169,16 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 			$new_value = $this->urls_to_field_value( $field, $new_urls );
 
 			if ( empty( $new_value ) || $new_value === $current_value ) {
+				if ( $needs_retry ) {
+					$this->log(
+						'Field value unchanged because one or more attachment URLs are not offloaded yet.',
+						array(
+							'entry_id' => (int) $entry['id'],
+							'field_id' => $field_id,
+						)
+					);
+				}
+
 				continue;
 			}
 
@@ -245,26 +274,150 @@ final class DPF_GPML_WP_Offload_Media_Compat {
 	}
 
 	private function schedule_refresh( $entry_id, $form_id, $attempt ) {
-		$args = array( absint( $entry_id ), absint( $form_id ), absint( $attempt ) );
+		$entry_id = absint( $entry_id );
+		$form_id  = absint( $form_id );
+		$attempt  = absint( $attempt );
 
-		if ( wp_next_scheduled( self::CRON_HOOK, $args ) ) {
+		if ( ! $entry_id || ! $form_id || ! $attempt || $attempt > self::MAX_ATTEMPTS ) {
 			return;
 		}
 
-		$result = wp_schedule_single_event( time() + self::RETRY_DELAY, self::CRON_HOOK, $args, true );
+		$queue = $this->get_queue();
+		$key   = $this->get_queue_key( $entry_id, $form_id );
+
+		if ( isset( $queue[ $key ] ) && (int) $queue[ $key ]['attempt'] >= $attempt ) {
+			$this->log(
+				'Refresh retry already queued.',
+				array(
+					'entry_id' => $entry_id,
+					'form_id'  => $form_id,
+					'attempt'  => (int) $queue[ $key ]['attempt'],
+					'next_run' => (int) $queue[ $key ]['next_run'],
+				)
+			);
+
+			return;
+		}
+
+		$next_run = time() + self::RETRY_DELAY;
+
+		$queue[ $key ] = array(
+			'entry_id' => $entry_id,
+			'form_id'  => $form_id,
+			'attempt'  => $attempt,
+			'next_run' => $next_run,
+		);
+
+		$this->update_queue( $queue );
+		$result = $this->ensure_queue_event_scheduled( $next_run );
 
 		$this->log(
-			'Scheduled refresh retry.',
+			'Queued refresh retry.',
 			array(
-				'entry_id' => $args[0],
-				'form_id'  => $args[1],
-				'attempt'  => $args[2],
-				'result'   => is_wp_error( $result ) ? $result->get_error_message() : $result,
+				'entry_id' => $entry_id,
+				'form_id'  => $form_id,
+				'attempt'  => $attempt,
+				'next_run' => $next_run,
+				'scheduled_event_result' => is_wp_error( $result ) ? $result->get_error_message() : $result,
 			)
 		);
 	}
-	private function get_lock_key( $entry_id ) {
-		return sprintf( 'dpf_gpml_womc_refresh_%d', absint( $entry_id ) );
+
+	private function process_due_queue( $source ) {
+		$queue = $this->get_queue();
+		$now   = time();
+		$due   = array();
+
+		foreach ( $queue as $key => $item ) {
+			if ( empty( $item['next_run'] ) || (int) $item['next_run'] > $now ) {
+				continue;
+			}
+
+			$due[ $key ] = $item;
+			unset( $queue[ $key ] );
+		}
+
+		$this->log(
+			'Queue processor checked for due refreshes.',
+			array(
+				'source'      => $source,
+				'queue_count' => count( $queue ) + count( $due ),
+				'due_count'   => count( $due ),
+			)
+		);
+
+		if ( empty( $due ) ) {
+			$this->update_queue( $queue );
+			$this->ensure_next_queue_event_scheduled( $queue );
+
+			return;
+		}
+
+		$this->update_queue( $queue );
+
+		foreach ( $due as $item ) {
+			$entry_id = absint( $item['entry_id'] ?? 0 );
+			$form_id  = absint( $item['form_id'] ?? 0 );
+			$attempt  = max( 1, absint( $item['attempt'] ?? 1 ) );
+
+			if ( ! $entry_id || ! $form_id ) {
+				continue;
+			}
+
+			$this->log( 'Queued refresh started.', compact( 'entry_id', 'form_id', 'attempt' ) );
+
+			$result = $this->refresh_entry_urls( $entry_id, $form_id );
+
+			if ( ! empty( $result['needs_retry'] ) && $attempt < self::MAX_ATTEMPTS ) {
+				$this->schedule_refresh( $entry_id, $form_id, $attempt + 1 );
+			}
+		}
+
+		$this->ensure_next_queue_event_scheduled( $this->get_queue() );
+	}
+
+	private function ensure_next_queue_event_scheduled( $queue ) {
+		if ( empty( $queue ) ) {
+			return false;
+		}
+
+		$next_run = null;
+		foreach ( $queue as $item ) {
+			if ( empty( $item['next_run'] ) ) {
+				continue;
+			}
+
+			$next_run = is_null( $next_run ) ? (int) $item['next_run'] : min( $next_run, (int) $item['next_run'] );
+		}
+
+		if ( ! $next_run ) {
+			return false;
+		}
+
+		return $this->ensure_queue_event_scheduled( $next_run );
+	}
+
+	private function ensure_queue_event_scheduled( $timestamp ) {
+		$next_scheduled = wp_next_scheduled( self::CRON_HOOK );
+		if ( $next_scheduled ) {
+			return true;
+		}
+
+		return wp_schedule_single_event( max( time(), (int) $timestamp ), self::CRON_HOOK, array(), true );
+	}
+
+	private function get_queue() {
+		$queue = get_option( self::QUEUE_OPTION, array() );
+
+		return is_array( $queue ) ? $queue : array();
+	}
+
+	private function update_queue( $queue ) {
+		update_option( self::QUEUE_OPTION, $queue, false );
+	}
+
+	private function get_queue_key( $entry_id, $form_id ) {
+		return sprintf( '%d:%d', absint( $entry_id ), absint( $form_id ) );
 	}
 
 	private function log( $message, $context = array() ) {

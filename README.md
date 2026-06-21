@@ -15,8 +15,8 @@ This plugin rebuilds GP Media Library-enabled file upload field values from thos
 
 1. Prefer `as3cf_get_attachment_url( $attachment_id, null, true )` when WP Offload Media has offloaded the file.
 2. Fall back to `wp_get_attachment_url( $attachment_id )`.
-3. Retry via WP-Cron when not all attachment IDs have provider URLs yet.
-4. Throttle refreshes per entry for a short period to avoid duplicate updates while testing or manually running cron.
+3. Queue retries when not all attachment IDs have provider URLs yet.
+4. Process due retry queue items when real WP-Cron loads WordPress.
 
 ## Installation
 
@@ -69,4 +69,10 @@ Relevant cron hook:
 
 ```text
 dpf_gpml_womc_refresh_entry_urls
+```
+
+Retry queue option:
+
+```text
+dpf_gpml_womc_retry_queue
 ```
